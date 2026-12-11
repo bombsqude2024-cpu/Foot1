@@ -1,4 +1,4 @@
-# ba_meta require api 8
+# ba_meta require api 9
 # StudioBon-FOOT1  |  Studio Soccer: map + game mode for BombSquad
 #
 # Contains:
@@ -178,6 +178,10 @@ class StudioPitch(HockeyStadium):
 
     name = MAP_NAME
 
+    @classmethod
+    def get_play_types(cls):
+        return ['football', 'hockey', 'melee', 'keep_away', 'team_flag']
+
     def __init__(self, vr_overlay_offset=None):
         super().__init__(vr_overlay_offset=vr_overlay_offset)
         half_l, half_w = 8.0, 4.6
@@ -311,7 +315,7 @@ class Ball(bs.Actor):
         if isinstance(msg, bs.DieMessage):
             if self.node:
                 self.node.delete()
-            activity = self._activity()
+            activity = self.getactivity(doraise=False)
             if activity and not msg.immediate:
                 activity.handlemessage(BallDiedMessage(self))
         elif isinstance(msg, bs.OutOfBoundsMessage):
@@ -329,7 +333,7 @@ class Ball(bs.Actor):
                 msg.radius, 0, fd[0], fd[1], fd[2])
             s_player = msg.get_source_player(Player)
             if s_player is not None:
-                activity = self._activity()
+                activity = self.getactivity(doraise=False)
                 if activity and s_player in activity.players:
                     self.last_players_to_touch[s_player.team.id] = s_player
                     self.last_player = s_player
@@ -539,7 +543,20 @@ class StudioSoccerGame(bs.TeamGameActivity[Player, Team]):
 
     @classmethod
     def get_supported_maps(cls, sessiontype):
-        return [MAP_NAME]
+        maps = []
+        try:
+            classic = babase.app.classic
+            for t in ('football', 'hockey'):
+                for m in classic.getmaps(t):
+                    if m not in maps:
+                        maps.append(m)
+        except Exception:
+            pass
+        if not maps:
+            maps = ['Football Stadium', 'Hockey Stadium']
+        if MAP_NAME not in maps and _map_registered():
+            maps.insert(0, MAP_NAME)
+        return maps
 
     def __init__(self, settings: dict) -> None:
         super().__init__(settings)
@@ -826,9 +843,27 @@ class StudioSoccerGame(bs.TeamGameActivity[Player, Team]):
 
 
 # --------------------------------------------------------------------------
-# Plugin: registers the map
+# Map registration (also done at import time, so the plugin toggle is not needed)
 # --------------------------------------------------------------------------
+def _map_registered() -> bool:
+    try:
+        return MAP_NAME in babase.app.classic.maps
+    except Exception:
+        return False
+
+
+def _register_map() -> None:
+    try:
+        if not _map_registered():
+            bs.register_map(StudioPitch)
+    except Exception:
+        _err()
+
+
+_register_map()
+
+
 # ba_meta export babase.Plugin
 class StudioFoot(babase.Plugin):
     def on_app_running(self) -> None:
-        bs.register_map(StudioPitch)
+        _register_map()
