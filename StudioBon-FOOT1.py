@@ -1,869 +1,905 @@
 # ba_meta require api 9
-# StudioBon-FOOT1  |  Studio Soccer: map + game mode for BombSquad
-#
-# Contains:
-#   * Map  "Studio Soccer Pitch"  (striped green pitch, white markings, floodlights)
-#   * Game "Studio Soccer"        (ball, goals, 3D scoreboard EST vs PRS,
-#                                  referee bot, TV-style goal / result graphics)
-#   * Plugin that registers the map (installer enables it automatically)
-#
-# Tweak the constants below if something looks off on your device.
-
 from __future__ import annotations
-
-import math
-import random
-
+import inspect
 import babase
+import random
+import bauiv1 as bui
 import bascenev1 as bs
-from bascenev1lib.actor.playerspaz import PlayerSpaz
+from os import listdir
+from bascenev1lib import maps
+from typing import TYPE_CHECKING
+from bascenev1lib.actor import playerspaz
+from bascenev1lib.actor.bomb import Bomb
+from bascenev1lib.actor.flag import Flag
 from bascenev1lib.gameutils import SharedObjects
-from bascenev1lib.maps import HockeyStadium
+from bascenev1lib.actor.zoomtext import ZoomText
+from bascenev1lib.actor.playerspaz import PlayerSpaz
+from bascenev1lib.actor.text import Text
+from bascenev1lib.actor.spaz import Spaz
+from bascenev1lib.actor.popuptext import PopupText
+from bascenev1lib.actor.scoreboard import Scoreboard
+from bascenev1lib.game.elimination import Icon
+from bascenev1 import get_foreground_host_activity as ga
+if TYPE_CHECKING:
+    from typing import Any, Sequence, Dict, Type, List, Optional, Union
 
-# --------------------------------------------------------------------------
-# Settings you can tweak
-# --------------------------------------------------------------------------
-MAP_NAME = 'Studio Soccer Pitch'
-TEAM_TAGS = ('EST', 'PRS')                       # team 0 (blue) / team 1 (red)
-TEAM_COLORS = ((0.30, 0.60, 1.00), (1.00, 0.32, 0.32))
-REF_TITLE = 'REFEREE'                            # text above the referee head
-REF_CHARACTER = 'Agent Johnson'
-REF_ANGLE_OFFSET = 0.0                           # set 180 if he faces away from the ball
-PITCH_Y = 0.03                                   # height of the grass overlay
-PITCH_HALF_LENGTH = None                         # None = auto from goals
-PITCH_HALF_WIDTH = None                          # None = auto
-GREEN_A = (0.07, 0.40, 0.10)
-GREEN_B = (0.10, 0.50, 0.13)
-LINE_COLOR = (0.95, 0.95, 0.95)
-DECORATE_PITCH = True
-BALL_MESH = 'shield'
-BALL_MESH_SCALE = 0.45
-BALL_BODY_SCALE = 0.9
-KICK_POWER = 1.7                                 # punch strength on the ball
-RESULT_AFTER_GOAL_CHANCE = 0.5                   # chance of a result card after a goal
+"All Rights Reserved. Tell us if you want this game in servers."
+"From HWProgram, completely developed and it is ready to be published."
+"Not mine, this mod was made by PABL0S, but I edited only myself in the first place."
 
 
-# --------------------------------------------------------------------------
-# Small helpers
-# --------------------------------------------------------------------------
-def _err() -> None:
+
+def _loc(**attrs):
+    """Create a locator node; retry without 'drawShadow' if unsupported."""
     try:
-        babase.print_exception()
+        return bs.newnode('locator', attrs=attrs)
     except Exception:
-        pass
+        attrs.pop('drawShadow', None)
+        return bs.newnode('locator', attrs=attrs)
 
 
-def _snd(name: str, vol: float = 1.0) -> None:
-    try:
-        bs.getsound(name).play(volume=vol)
-    except Exception:
-        pass
-
-
-def _tex(name: str):
-    try:
-        return bs.gettexture(name)
-    except Exception:
-        return None
-
-
-def _kill(node) -> None:
-    try:
-        if node:
-            node.delete()
-    except Exception:
-        pass
-
-
-def _text(txt, pos, scale=1.0, color=(1, 1, 1), h='center', v='center',
-          hatt='center', vatt='center', flat=0.0, shadow=0.5, maxw=0.0):
-    attrs = {
-        'text': txt, 'position': pos, 'scale': scale, 'color': color,
-        'h_align': h, 'v_align': v, 'h_attach': hatt, 'v_attach': vatt,
-        'flatness': flat, 'shadow': shadow,
-    }
-    if maxw:
-        attrs['maxwidth'] = maxw
-    return bs.newnode('text', attrs=attrs)
-
-
-def _plate(pos, size, opacity=0.8, attach='center'):
-    return bs.newnode('image', attrs={
-        'texture': _tex('shadow'), 'attach': attach, 'position': pos,
-        'scale': size, 'opacity': opacity})
-
-
-class Text3D:
-    """Text with an extruded (3D) look made from stacked layers."""
-
-    def __init__(self, text, pos, scale, color, depth=4, h='center',
-                 hatt='center', vatt='center', step=1.3, maxw=0.0,
-                 back=(0.02, 0.03, 0.08)):
-        self.base = scale
-        self.layers = []
-        self.pairs = []
-        for i in range(depth, 0, -1):
-            p = (pos[0] + i * step, pos[1] - i * step)
-            n = _text(text, p, scale, back, h, 'center', hatt, vatt,
-                      flat=1.0, shadow=0.0, maxw=maxw)
-            self.layers.append(n)
-            self.pairs.append((n, p))
-        n = _text(text, pos, scale, color, h, 'center', hatt, vatt,
-                  flat=0.35, shadow=0.0, maxw=maxw)
-        self.layers.append(n)
-        self.pairs.append((n, pos))
-
-    def set(self, text) -> None:
-        for n in self.layers:
-            try:
-                n.text = text
-            except Exception:
-                pass
-
-    def pop(self) -> None:
-        for n in self.layers:
-            try:
-                bs.animate(n, 'scale', {0: self.base * 1.7, 0.35: self.base})
-            except Exception:
-                pass
-
-
-def _present(items, hold=4.5, dx=-1500.0, intro=0.45, outro=0.4) -> None:
-    """Slide nodes in from the side, hold, then slide out and delete."""
-    t_hold = intro + hold
-    for node, (x, y) in items:
-        try:
-            bs.animate_array(node, 'position', 2, {
-                0.0: (x + dx, y), intro * 0.7: (x + 28, y), intro: (x, y),
-                t_hold: (x, y), t_hold + outro: (x - dx, y)})
-            bs.timer(t_hold + outro + 0.05, bs.Call(_kill, node))
-        except Exception:
-            _err()
-
-
-def _clock_str(sec) -> str:
-    sec = max(0, int(sec))
-    return '%02d:%02d' % (sec // 60, sec % 60)
-
-
-# --------------------------------------------------------------------------
-# Map
-# --------------------------------------------------------------------------
-def _quad(cx, cz, w, d, color, opacity=1.0, y=PITCH_Y):
-    n = bs.newnode('locator', attrs={
-        'shape': 'box', 'position': (cx, y, cz), 'color': color,
-        'opacity': opacity, 'draw_beauty': True, 'additive': False})
-    for size in ((w, 0.0, d), (w, d), (w,)):
-        try:
-            n.size = size
-            break
-        except Exception:
-            continue
-    return n
-
-
-def _ring(cx, cz, diameter, color, y=PITCH_Y + 0.01):
-    n = bs.newnode('locator', attrs={
-        'shape': 'circleOutline', 'position': (cx, y, cz), 'color': color,
-        'opacity': 1.0, 'draw_beauty': True, 'additive': False})
-    try:
-        n.size = (diameter,)
-    except Exception:
-        pass
-    return n
-
-
-class StudioPitch(HockeyStadium):
-    """Hockey-rink geometry (goals/nets/boards) dressed up as a soccer pitch."""
-
-    name = MAP_NAME
-
-    @classmethod
-    def get_play_types(cls):
-        return ['football', 'hockey', 'melee', 'keep_away', 'team_flag']
-
-    def __init__(self, vr_overlay_offset=None):
-        super().__init__(vr_overlay_offset=vr_overlay_offset)
-        half_l, half_w = 8.0, 4.6
-        try:
-            b1 = self.defs.boxes['goal1']
-            b2 = self.defs.boxes['goal2']
-            half_l = abs(b1[0] - b2[0]) / 2.0
-            half_w = half_l * 0.58
-        except Exception:
-            pass
-        if PITCH_HALF_LENGTH:
-            half_l = PITCH_HALF_LENGTH
-        if PITCH_HALF_WIDTH:
-            half_w = PITCH_HALF_WIDTH
-        self.pitch_half_l = half_l
-        self.pitch_half_w = half_w
-        try:
-            gn = bs.getactivity().globalsnode
-            gn.tint = (0.62, 0.68, 0.80)
-            gn.ambient_color = (0.78, 0.85, 0.92)
-            gn.vignette_outer = (0.35, 0.40, 0.45)
-            gn.vignette_inner = (0.78, 0.80, 0.85)
-        except Exception:
-            _err()
-        if DECORATE_PITCH:
-            try:
-                self._build_pitch()
-            except Exception:
-                _err()
-        try:
-            self._build_lights()
-        except Exception:
-            _err()
-
-    def _build_pitch(self) -> None:
-        L, W = self.pitch_half_l, self.pitch_half_w
-        n = 12
-        sw = 2.0 * L / n
-        for i in range(n):
-            col = GREEN_A if i % 2 == 0 else GREEN_B
-            _quad(-L + sw * (i + 0.5), 0.0, sw + 0.02, 2 * W, col)
-        t = 0.14
-        _quad(0, W, 2 * L, t, LINE_COLOR)
-        _quad(0, -W, 2 * L, t, LINE_COLOR)
-        _quad(L, 0, t, 2 * W, LINE_COLOR)
-        _quad(-L, 0, t, 2 * W, LINE_COLOR)
-        _quad(0, 0, t, 2 * W, LINE_COLOR)
-        _ring(0, 0, W * 0.95, LINE_COLOR)
-        _ring(0, 0, 0.35, LINE_COLOR)
-        for s in (-1, 1):
-            # penalty area
-            depth, pw = L * 0.30, W * 0.58
-            _quad(s * (L - depth), 0, t, 2 * pw, LINE_COLOR)
-            _quad(s * (L - depth / 2), pw, depth, t, LINE_COLOR)
-            _quad(s * (L - depth / 2), -pw, depth, t, LINE_COLOR)
-            # goal area
-            depth2, gw = L * 0.12, W * 0.30
-            _quad(s * (L - depth2), 0, t, 2 * gw, LINE_COLOR)
-            _quad(s * (L - depth2 / 2), gw, depth2, t, LINE_COLOR)
-            _quad(s * (L - depth2 / 2), -gw, depth2, t, LINE_COLOR)
-            _ring(s * (L - depth * 0.78), 0, 0.3, LINE_COLOR)
-
-    def _build_lights(self) -> None:
-        L, W = self.pitch_half_l, self.pitch_half_w
-        for sx in (-1, 1):
-            for sz in (-1, 1):
-                bs.newnode('light', attrs={
-                    'position': (sx * L * 0.75, 9.0, sz * W * 1.6),
-                    'color': (1.0, 0.97, 0.88), 'radius': 0.9,
-                    'intensity': 1.1, 'volume_intensity_scale': 0.8,
-                    'height_attenuated': False})
-
-
-# --------------------------------------------------------------------------
-# Ball
-# --------------------------------------------------------------------------
 class BallDiedMessage:
-    def __init__(self, ball) -> None:
+    def __init__(self, ball: Ball):
         self.ball = ball
 
+class Ball(bs.Actor):
+    def __init__(self, position: Sequence[float] = (0.0, 0.0, 0.0), is_area_of_interest: Bool = True):
+        super().__init__()
+        activity = self.getactivity()
+        assert activity is not None
+        assert isinstance(activity, SoccerGame)
+        self.scale = 1
+        self.mesh_scale = self.scale*0.25
+        self.gravity = 1.0
+        shared = SharedObjects.get()
+        ball_material = [shared.footing_material]
+        ball_material = [shared.object_material, activity.ball_material]
+        self.all_players_hitted: List[Player] = []
+        self.all_players_touched: Dict[int, Player] = {}
+        self.spawn_pos = (position[0], position[1]+0.5, position[2])
+        self.node = bs.newnode('prop',delegate=self,attrs={
+            'mesh': activity.ball_model,
+            'color_texture': activity.ball_tex,
+            'body': 'sphere',
+            'body_scale': self.scale, # the real colliding size
+            'mesh_scale': self.mesh_scale, # the outside appearance
+            'reflection': 'soft',
+            'reflection_scale': [0.2],
+            'shadow_size': 1.3,
+            'is_area_of_interest': is_area_of_interest,
+            'position': self.spawn_pos,
+            'materials': ball_material,
+            'gravity_scale': 0
+            })
+        bs.animate(self.node, 'mesh_scale', {0:0, 0.2:0.33, 0.26:self.mesh_scale})
+
+    def handlemessage(self, msg: Any) -> Any:
+        if isinstance(msg, bs.DieMessage):
+            assert self.node
+            self.node.delete()
+            activity = self.getactivity(doraise=False)
+            if activity and not msg.immediate:
+                activity.handlemessage(BallDiedMessage(self))
+        elif isinstance(msg, bs.OutOfBoundsMessage):
+            activity = self.getactivity(doraise=False)
+            if activity and activity.gk_mode:
+                activity.handle_ball_wall_collide()
+            assert self.node
+            self.node.position = self.spawn_pos
+        elif isinstance(msg, bs.HitMessage):
+            assert self.node
+            assert msg.force_direction is not None
+            s_player = msg.get_source_player(Player)
+            x = 1 # power multiplier
+            if s_player is not None:
+                activity = self.getactivity(doraise=False)
+                if activity:
+                    if s_player in activity.players:
+                        self.all_players_touched[s_player.team.id] = s_player
+                        self.all_players_hitted.append(s_player)
+                        if activity.assistant_mode:
+                            if activity.activated:
+                                activity.left_right = 0
+                                activity.up_down = 0
+                                x = 1.2
+                            else:
+                                activity.left_right = 1
+                                activity.up_down = 1
+                                activity.assistant_setup()
+            self.node.handlemessage(
+                'impulse',
+                msg.pos[0],
+                msg.pos[1],
+                msg.pos[2],
+                msg.velocity[0],
+                msg.velocity[1],
+                msg.velocity[2],
+                1.0 * msg.magnitude,
+                1.0 * msg.velocity_magnitude,
+                msg.radius,
+                0,
+                msg.force_direction[0],
+                msg.force_direction[1],
+                msg.force_direction[2],
+            )
+
+        else:
+            super().handlemessage(msg)
+
+class Wall(bs.Actor):
+    def __init__(self, position: Tuple[float, float, float]=(0,0,0), scale: Tuple[int, int, int]=(10,10,10)):
+        super().__init__()
+        activity = self.getactivity()
+        self.node = bs.newnode('region',attrs={
+            'position': position,
+            'scale': scale,
+            'type': 'box',
+            'materials': [activity.wall_material]
+            })
+
+class Dot(bs.Actor):
+    def __init__(self, position: Tuple[float, float, float]=(0,0,0), size: List[int]=[0.3], color: Tuple[float, float, float]=(1,0,0)):
+        super().__init__()
+        activity = bs.getactivity()
+        self.node = _loc(shape='circle', color=color, opacity=1,
+                         position=position, size=size, drawShadow=False)
+
+class Text(bs.Actor):
+    def __init__(self, text: Str='' , scale: Float=1.0, position: Tuple(Float, Float, Float)=(0,0,0), color: Tuple(Float, Float, Float)=(1,0,0), shadow: float=1.0, h_align=None, v_attach=None, in_world=True, big=False, trail=True):
+        super().__init__()
+        activity = bs.getactivity()
+        _attrs = {
+            'text': text,
+            'color': color,
+            'position': position,
+            'scale': scale,
+            'in_world': in_world,
+            'shadow': shadow,
+            'big': big,
+            }
+        try:
+            _attrs['opacity'] = 1
+            self.node = bs.newnode('text', attrs=dict(_attrs))
+        except Exception:
+            _attrs.pop('opacity', None)
+            self.node = bs.newnode('text', attrs=_attrs)
+        if h_align is not None:
+            self.node.h_align = h_align
+        if v_attach is not None:
+            self.node.v_attach = v_attach
+
+    def delete(self) -> None:
+        self.node.delete()
 
 class Player(bs.Player['Team']):
     pass
-
 
 class Team(bs.Team[Player]):
     def __init__(self) -> None:
         self.score = 0
 
-
-class Ball(bs.Actor):
-    def __init__(self, game, position=(0.0, 1.2, 0.0)) -> None:
-        super().__init__()
-        shared = SharedObjects.get()
-        self.last_players_to_touch: dict = {}
-        self.last_player = None
-        self.scored = False
-        self.node = bs.newnode('prop', delegate=self, attrs={
-            'mesh': bs.getmesh(BALL_MESH),
-            'color_texture': _tex('white'),
-            'body': 'sphere',
-            'body_scale': BALL_BODY_SCALE,
-            'mesh_scale': BALL_MESH_SCALE,
-            'density': 5.0,
-            'damping': 0.35,
-            'gravity_scale': 1.0,
-            'shadow_size': 0.8,
-            'reflection': 'soft',
-            'reflection_scale': [0.3],
-            'position': position,
-            'materials': [shared.object_material, game.ball_material]})
-        self._light = bs.newnode('light', owner=self.node, attrs={
-            'color': (1.0, 1.0, 1.0), 'radius': 0.14, 'intensity': 0.5,
-            'volume_intensity_scale': 0.0})
-        self.node.connectattr('position', self._light, 'position')
-        self._trail_timer = bs.Timer(0.06, bs.WeakCall(self._trail), repeat=True)
-
-    def _trail(self) -> None:
-        if not self.node:
-            return
-        try:
-            v = self.node.velocity
-            speed = math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2)
-            if speed > 7.0:
-                bs.emitfx(position=self.node.position, velocity=(0, 0.5, 0),
-                          count=3, scale=0.5, spread=0.1, chunk_type='spark')
-        except Exception:
-            pass
-
-    def handlemessage(self, msg):
-        if isinstance(msg, bs.DieMessage):
-            if self.node:
-                self.node.delete()
-            activity = self.getactivity(doraise=False)
-            if activity and not msg.immediate:
-                activity.handlemessage(BallDiedMessage(self))
-        elif isinstance(msg, bs.OutOfBoundsMessage):
-            self.handlemessage(bs.DieMessage())
-        elif isinstance(msg, bs.HitMessage):
-            if not self.node:
-                return None
-            fd = msg.force_direction
-            if fd is None:
-                fd = (0.0, 0.0, 0.0)
-            self.node.handlemessage(
-                'impulse', msg.pos[0], msg.pos[1], msg.pos[2],
-                msg.velocity[0], msg.velocity[1], msg.velocity[2],
-                KICK_POWER * msg.magnitude, KICK_POWER * msg.velocity_magnitude,
-                msg.radius, 0, fd[0], fd[1], fd[2])
-            s_player = msg.get_source_player(Player)
-            if s_player is not None:
-                activity = self.getactivity(doraise=False)
-                if activity and s_player in activity.players:
-                    self.last_players_to_touch[s_player.team.id] = s_player
-                    self.last_player = s_player
-        else:
-            return super().handlemessage(msg)
-        return None
-
-
-# --------------------------------------------------------------------------
-# Referee (agent standing outside the pitch, always watching the ball)
-# --------------------------------------------------------------------------
-class Referee:
-    def __init__(self, pos, ball_pos_getter) -> None:
-        self.pos = pos
-        self._get = ball_pos_getter
-        self.spaz = None
-        self._timer = None
-        try:
-            from bascenev1lib.actor.spaz import Spaz
-            self.spaz = Spaz(color=(0.08, 0.08, 0.10),
-                             highlight=(0.9, 0.9, 0.9),
-                             character=REF_CHARACTER,
-                             source_player=None,
-                             start_invincible=False,
-                             can_accept_powerups=False)
-            n = self.spaz.node
-            n.invincible = True
-            n.fly = True
-            n.name = REF_TITLE
-            n.name_color = (1.0, 0.85, 0.2)
-            self.spaz.handlemessage(bs.StandMessage(pos, 0.0))
-            self._timer = bs.Timer(0.05, bs.WeakCall(self.update), repeat=True)
-        except Exception:
-            _err()
-
-    def update(self) -> None:
-        try:
-            if not self.spaz or not self.spaz.node:
-                return
-            bp = self._get()
-            if bp is None:
-                return
-            dx = bp[0] - self.pos[0]
-            dz = bp[2] - self.pos[2]
-            ang = math.degrees(math.atan2(dx, dz)) + REF_ANGLE_OFFSET
-            self.spaz.handlemessage(bs.StandMessage(self.pos, ang))
-        except Exception:
-            pass
-
-    def cheer(self) -> None:
-        try:
-            if self.spaz and self.spaz.node:
-                self.spaz.handlemessage(bs.CelebrateMessage(1.5))
-        except Exception:
-            pass
-
-
-# --------------------------------------------------------------------------
-# 3D scoreboard
-# --------------------------------------------------------------------------
-class Board:
-    def __init__(self, score_to_win: int, timed: bool) -> None:
-        self.nodes = []
-        for _ in range(3):
-            self.nodes.append(_plate((0, -52), (660, 128), 0.9, 'topCenter'))
-        for _ in range(2):
-            self.nodes.append(_plate((0, -120), (250, 62), 0.9, 'topCenter'))
-        top = dict(hatt='center', vatt='top')
-        self.tag_l = Text3D(TEAM_TAGS[0], (-222, -50), 1.75, TEAM_COLORS[0], **top)
-        self.tag_r = Text3D(TEAM_TAGS[1], (222, -50), 1.75, TEAM_COLORS[1], **top)
-        self.sa = Text3D('0', (-92, -52), 3.0, (1, 1, 1), **top)
-        self.sb = Text3D('0', (92, -52), 3.0, (1, 1, 1), **top)
-        self.colon = Text3D(':', (0, -50), 2.6, (1.0, 0.85, 0.2), depth=3, **top)
-        self.clock = Text3D('00:00', (0, -121), 1.2, (1.0, 0.93, 0.55),
-                            depth=2, **top)
-        live = _text('LIVE', (-222, -121), 0.85, (1.0, 0.25, 0.25),
-                     hatt='center', vatt='top')
-        self.nodes.append(live)
-        try:
-            bs.animate(live, 'scale', {0: 0.85, 0.5: 1.0, 1.0: 0.85}, loop=True)
-        except Exception:
-            pass
-        info = 'FIRST TO %d' % score_to_win
-        self.nodes.append(_text(info, (222, -121), 0.75, (0.8, 0.85, 0.95),
-                                hatt='center', vatt='top'))
-
-    def set_scores(self, a: int, b: int, pop: int = -1) -> None:
-        self.sa.set(str(a))
-        self.sb.set(str(b))
-        if pop == 0:
-            self.sa.pop()
-        elif pop == 1:
-            self.sb.pop()
-
-    def set_clock(self, sec) -> None:
-        self.clock.set(_clock_str(sec))
-
-
-# --------------------------------------------------------------------------
-# TV style graphics
-# --------------------------------------------------------------------------
-class Broadcast:
-    def kickoff(self) -> None:
-        t = Text3D('KICK OFF', (0, 120), 3.4, (1.0, 0.85, 0.2), depth=5)
-        for n in t.layers:
-            bs.animate(n, 'scale', {0: 0.0, 0.25: t.base * 1.3, 0.4: t.base,
-                                    1.6: t.base, 1.95: 0.0})
-            bs.timer(2.1, bs.Call(_kill, n))
-
-    def goal(self, name, icon, team_idx, own, sa, sb, clock) -> None:
-        col = TEAM_COLORS[team_idx]
-        tag = TEAM_TAGS[team_idx]
-        # 1) giant GOAL text
-        big = Text3D('OWN GOAL' if own else 'GOAL!', (0, 150),
-                     4.2 if own else 5.4, (1.0, 0.85, 0.2), depth=6)
-        for n in big.layers:
-            bs.animate(n, 'scale', {0: 0.0, 0.22: big.base * 1.35,
-                                    0.4: big.base, 2.0: big.base, 2.35: 0.0})
-            bs.timer(2.5, bs.Call(_kill, n))
-        # 2) lower-third banner
-        y = -215
-        items = []
-        for _ in range(3):
-            items.append((_plate((0, y), (1260, 240), 0.88), (0, y)))
-        if icon:
-            try:
-                img = bs.newnode('image', attrs={
-                    'texture': icon['texture'],
-                    'tint_texture': icon['tint_texture'],
-                    'tint_color': icon['tint_color'],
-                    'tint2_color': icon['tint2_color'],
-                    'attach': 'center', 'position': (-520, y),
-                    'scale': (170, 170)})
-                items.append((img, (-520, y)))
-            except Exception:
-                _err()
-        nm = Text3D(name, (-410, y + 25), 2.3, (1, 1, 1), h='left', depth=3,
-                    maxw=470)
-        items += nm.pairs
-        sub = Text3D(('OWN GOAL  -  ' if own else 'GOAL  -  ') + tag,
-                     (-410, y - 38), 1.25, col, h='left', depth=2, maxw=470)
-        items += sub.pairs
-        l = Text3D(TEAM_TAGS[0], (225, y + 8), 1.9, TEAM_COLORS[0], depth=3)
-        m = Text3D('%d - %d' % (sa, sb), (365, y + 8), 3.0, (1, 1, 1), depth=4)
-        r = Text3D(TEAM_TAGS[1], (505, y + 8), 1.9, TEAM_COLORS[1], depth=3)
-        items += l.pairs + m.pairs + r.pairs
-        tm = _text(clock, (365, y - 52), 1.0, (1.0, 0.93, 0.55))
-        items.append((tm, (365, y - 52)))
-        _present(items, hold=4.6)
-
-    def result(self, sa, sb, clock, title='CURRENT RESULT') -> None:
-        y = 40
-        items = []
-        for _ in range(3):
-            items.append((_plate((0, y), (1000, 300), 0.88), (0, y)))
-        items += Text3D(title, (0, y + 95), 1.5, (1.0, 0.85, 0.2), depth=2).pairs
-        items += Text3D(TEAM_TAGS[0], (-300, y + 5), 2.6, TEAM_COLORS[0]).pairs
-        items += Text3D('%d : %d' % (sa, sb), (0, y + 5), 4.2, (1, 1, 1),
-                        depth=5).pairs
-        items += Text3D(TEAM_TAGS[1], (300, y + 5), 2.6, TEAM_COLORS[1]).pairs
-        tm = _text('TIME  ' + clock, (0, y - 85), 1.2, (0.85, 0.9, 1.0))
-        items.append((tm, (0, y - 85)))
-        _present(items, hold=4.2)
-
-    def final(self, sa, sb) -> None:
-        y = 40
-        items = []
-        for _ in range(3):
-            items.append((_plate((0, y), (1000, 330), 0.9), (0, y)))
-        items += Text3D('FULL TIME', (0, y + 110), 2.2, (1.0, 0.85, 0.2),
-                        depth=3).pairs
-        items += Text3D(TEAM_TAGS[0], (-300, y + 10), 2.6, TEAM_COLORS[0]).pairs
-        items += Text3D('%d : %d' % (sa, sb), (0, y + 10), 4.4, (1, 1, 1),
-                        depth=5).pairs
-        items += Text3D(TEAM_TAGS[1], (300, y + 10), 2.6, TEAM_COLORS[1]).pairs
-        if sa == sb:
-            verdict, vcol = 'DRAW', (0.9, 0.9, 0.9)
-        else:
-            w = 0 if sa > sb else 1
-            verdict, vcol = TEAM_TAGS[w] + ' WINS', TEAM_COLORS[w]
-        items += Text3D(verdict, (0, y - 100), 2.2, vcol, depth=3).pairs
-        _present(items, hold=6.0)
-
-
-# --------------------------------------------------------------------------
-# Game
-# --------------------------------------------------------------------------
 # ba_meta export bascenev1.GameActivity
-class StudioSoccerGame(bs.TeamGameActivity[Player, Team]):
-    name = 'Studio Soccer'
-    description = 'Run into the ball or punch it to score goals.'
+class SoccerGame(bs.TeamGameActivity[Player, Team]):
+
+    creator = "HWProgram"
+    name = 'Soccer'
+    description = f"Score some goals. \nEntirely edited by HWProgram,\nCreated by PABL0S."
+    gk_easy, gk_medium, gk_hard = 300, 350, 380
     available_settings = [
-        bs.IntSetting('Score to Win', min_value=1, default=7, increment=1),
-        bs.IntChoiceSetting('Time Limit', choices=[
-            ('None', 0), ('1 Minute', 60), ('2 Minutes', 120),
-            ('5 Minutes', 300), ('8 Minutes', 480), ('10 Minutes', 600),
-            ('20 Minutes', 1200)], default=300),
-        bs.FloatChoiceSetting('Respawn Times', choices=[
-            ('Shorter', 0.25), ('Short', 0.5), ('Normal', 1.0),
-            ('Long', 2.0), ('Longer', 4.0)], default=1.0),
-        bs.BoolSetting('Epic Mode', default=False),
-    ]
+    bs.IntSetting('Target Score',
+        min_value=1,
+        default=10,
+        increment=1
+        ),
+    bs.IntChoiceSetting('Game Time',choices=[
+        ('None', 0),
+        ('1 Minute', 60),
+        ('2 Minutes', 120),
+        ('5 Minutes', 300),
+        ('10 Minutes', 600),
+        ('20 Minutes', 1200)
+        ],
+       default=300
+        ),
+    bs.FloatChoiceSetting('Respawn Times',choices=[
+        ('Shorter', 0.1),
+        ('Short', 0.5),
+        ('Normal', 1.0),
+        ('Long', 2.0),
+        ('Longer', 4.0)
+        ],
+        default=0.1
+        ),
+    bs.IntChoiceSetting('GK Practice Mode',choices=[
+        ('Disabled', 0),
+        ('Beginner', gk_easy),
+        ('Amatuer', gk_medium),
+        ('Intermediate', gk_hard),
+        ],
+        default=0
+        ),
+    bs.IntChoiceSetting('Ball Texture',choices=[
+        ('Blue Stripes', 1),
+        ('Orange Stripes', 2),
+        ('Yellow Stripes', 3),
+        ('Black&White Stripes', 4),
+        ('touchArrowsActions Texture', 5),
+        ('Green Stripes', 6),
+        ('Red Stripes', 7),
+        ],
+        default=1
+        ),
+    bs.BoolSetting('Epic SlowMotion', True),
+    bs.BoolSetting('Map Limits (Invisible Walls)', False),
+    bs.BoolSetting('Map Posters', False),
+    bs.BoolSetting('Night Mode', True),
+    bs.BoolSetting('Invincible Players', True),
+    bs.BoolSetting('Enable Pickup', False),
+    bs.BoolSetting('Icy Ground', False),
+    bs.BoolSetting('Assisted Ball', False)]
+    default_music = bs.MusicType.HOCKEY
+
 
     @classmethod
-    def supports_session_type(cls, sessiontype) -> bool:
+    def supports_session_type(cls, sessiontype: Type[bs.Session]) -> bool:
         return issubclass(sessiontype, bs.DualTeamSession)
 
     @classmethod
-    def get_supported_maps(cls, sessiontype):
-        maps = []
+    def get_supported_maps(cls, sessiontype: Type[bs.Session]) -> List[str]:
+        wanted = ['Soccer Stadium', 'Football Stadium', 'Football Stadium V2',
+                  'Soccer Stadium V2', 'Soccer Stadium V2 Special',
+                  'Soccer Stadium V2 Copa Libertadores']
         try:
-            classic = babase.app.classic
-            for t in ('football', 'hockey'):
-                for m in classic.getmaps(t):
-                    if m not in maps:
-                        maps.append(m)
+            have = babase.app.classic.maps
+            found = [m for m in wanted if m in have]
+            if found:
+                return found
         except Exception:
             pass
-        if not maps:
-            maps = ['Football Stadium', 'Hockey Stadium']
-        if MAP_NAME not in maps and _map_registered():
-            maps.insert(0, MAP_NAME)
-        return maps
+        return ['Football Stadium']
 
-    def __init__(self, settings: dict) -> None:
+    def __init__(self, settings: dict):
         super().__init__(settings)
         shared = SharedObjects.get()
-        self._epic = bool(settings['Epic Mode'])
-        self._score_to_win = int(settings['Score to Win'])
-        self._time_limit = float(settings['Time Limit'])
-        self.slow_motion = self._epic
-        self.default_music = (bs.MusicType.EPIC if self._epic
-                              else bs.MusicType.HOCKEY)
-        self._ball = None
-        self._ball_spawn_pos = (0.0, 1.2, 0.0)
-        self._resetting = False
-        self._ended = False
-        self._half_shown = False
-        self._elapsed = 0
-        self._board = None
-        self._bc = Broadcast()
-        self._ref = None
-        self._score_regions: list = []
-        self._tick_timer = None
 
+        # Game Modes
+        self.gk_mode = int(settings['GK Practice Mode'])
+        self.gk_level = {0:None, self.gk_easy:'Easy ★', self.gk_medium:'Medium ★★', self.gk_hard:'Hard ★★★'}[self.gk_mode]
+        self.assistant_mode = bool(settings['Assisted Ball'])
+
+        # Game Settings
+        self.map_posters = bool(settings['Map Posters'])
+        self.limited_map = bool(settings['Map Limits (Invisible Walls)'])
+        self.invincible_mode = bool(settings['Invincible Players'])
+        self.enable_pickup = bool(settings['Enable Pickup'])
+        self.icy_ground = bool(settings['Icy Ground'])
+        self.slow_motion = bool(settings['Epic SlowMotion'])
+        self.night_mode = bool(settings['Night Mode'])
+        self.score_to_win = int(settings['Target Score'])
+        self.time_limit = float(settings['Game Time'])
+        self.cheer_sound = bui.getsound('cheer')
+        self.chant_sound = bui.getsound('crowdChant')
+        self.foghorn_sound = bui.getsound('foghorn')
+        self.swipsound = bui.getsound('swip')
+        self.whistle_sound = bui.getsound('refWhistle')
+        self.ball_textures = {
+            1 : bs.gettexture('ouyaUButton'),
+            2 : bs.gettexture('ouyaIcon'),
+            3 : bs.gettexture('ouyaYButton'),
+            4 : bs.gettexture('smoke'),
+            5 : bs.gettexture('touchArrowsActions'),
+            6 : bs.gettexture('ouyaOButton'),
+            7 : bs.gettexture('ouyaAButton'),
+            }
+        self.ball_tex = self.ball_textures[int(settings['Ball Texture'])]
+        self.ball_model = bs.getmesh('shield')
+        self.ball_sound = bs.getsound('footImpact01')
+        self.emojis = ["\ue043","\ue04f",'\ue046','\ue048'] # for scoring suspense
+        self.expressions = ['SUUIIII!','CALMA CALMA','BOOOM!','GOOOOAAL!']
+        # Materials And Regions
         self.ball_material = bs.Material()
-        self.ball_material.add_actions(actions=(
-            ('modify_part_collision', 'friction', 0.35),
-            ('modify_part_collision', 'collide', True)))
         self.ball_material.add_actions(
-            conditions=('they_have_material', shared.pickup_material),
-            actions=('modify_part_collision', 'collide', False))
+            actions=(('modify_part_collision','friction', 0.5)))
         self.ball_material.add_actions(
-            conditions=(('we_are_younger_than', 100), 'and',
-                        ('they_have_material', shared.object_material)),
-            actions=('modify_node_collision', 'collide', False))
+            conditions=('they_have_material',shared.pickup_material),
+            actions=('modify_part_collision','collide', True))
+        self.ball_material.add_actions(
+            conditions=(('we_are_younger_than', 100),'and',('they_have_material', shared.object_material)),
+            actions=('modify_node_collision', 'collide', True))
+        self.ball_material.add_actions(
+            conditions=('they_have_material',shared.footing_material),
+            actions=('impact_sound',self.ball_sound, 0.2, 5))
+        self.ball_material.add_actions(
+            conditions=('they_have_material',shared.footing_material),
+            actions=('roll_sound',bs.getsound('gravelSkid'), 0.2, 0.25))
         self.ball_material.add_actions(
             conditions=('they_have_material', shared.player_material),
-            actions=('call', 'at_connect', self._ball_touched))
-        self._score_region_material = bs.Material()
-        self._score_region_material.add_actions(
+            actions=(('call', 'at_connect', self.handle_ball_player_collide)))
+        self.score_region_material = bs.Material()
+        self.score_region_material.add_actions(
             conditions=('they_have_material', self.ball_material),
-            actions=(('modify_part_collision', 'collide', True),
-                     ('modify_part_collision', 'physical', False),
-                     ('call', 'at_connect', self._handle_score)))
+            actions=(('modify_part_collision', 'collide',True),
+            ('modify_part_collision', 'physical', False),
+            ('call', 'at_connect', self.handle_score_gk_mode if self.gk_mode else self.handle_score)))
+        self.wall_material = bs.Material()
+        self.wall_material.add_actions(
+            conditions=('they_have_material', self.ball_material),
+            actions=(('modify_part_collision', 'collide',True),
+            ('call', 'at_connect', self.handle_ball_wall_collide)))
+        self.item_material = bs.Material()
+        self.item_material.add_actions(
+            actions=(
+            ('modify_part_collision', 'collide', True),
+            ('modify_part_collision', 'physical', True)))
 
-    def get_instance_description(self):
-        if self._score_to_win == 1:
-            return 'Score a goal.'
-        return 'Score ${ARG1} goals.', self._score_to_win
+        self.score_regions: Optional[List[bs.NodeActor]] = []
+        self.ball_spawn_pos: Optional[Sequence[float]] = None
+        self.ball: Optional[Ball] = None
 
-    def get_instance_description_short(self):
-        if self._score_to_win == 1:
-            return 'score a goal'
-        return 'score ${ARG1} goals', self._score_to_win
+        # Extras & Abbreviations
+        self.red_dot_y = 9/1000 # Red Dot Height From Ground
+        self.rainbow_animate = {0:(1,0,0), 0.5:(1,1,0), 1:(0,1,0), 1.5:(0,1,1), 2:(0,0,1), 2.5:(1,0,1), 3:(1,0,0)}
+        self.bsd = 3.7 # Ball Spawn Delay
+        self.ctt = 0.03 # Scorer Text Transition Time
+        self.att = self.ctt # Assister Text Transition Time (as the scorer)
+        self.glt = 0.1 # Scorer Glow Transition Time
+        self.gtt = self.ctt # "GOALLL!" Text Transition Time (as the scorer also)
+        self.sgt = 0.2 # Scorer Glow Transition Time
+        self.gd = "Hit The Ball Towards The Goal To Score." # Game Beginning Description
+        self.hdag = 'Score a Goal' # Heading Description (a goal)
+        self.hd = f"Score {self.score_to_win} Goals." # Heading Description (several goals)
+        self.gmgd = f"Save Your Goal « LEVEL : {self.gk_level} »" # GK Mode Game Beginning Description
+        self.gmhd = f"Goal Keeper Mode « LEVEL : {self.gk_level} »"# GK Mode Heading Description
+        self.gmbsd = 0.5 # GK Mode Ball Spawn Delay
+        self.activated = False # For Assistant Mode (A.M)
+        self.left_right, self.up_down = 1, 1 # For A.M
+        if self.gk_mode:
+            self.tips = [bs.GameTip(
+                'Shoot The Ball Towards Purple Lines So You Score.',
+                icon=bs.gettexture('neoSpazIcon'),
+                sound=bs.getsound('ding')
+                )]
+        else:
+            self.scoreboard = Scoreboard()
 
-    # ---- lifecycle ----
     def on_begin(self) -> None:
         super().on_begin()
-        try:
-            fp = self.map.get_flag_position(None)
-            self._ball_spawn_pos = (fp[0], max(fp[1], 1.2), fp[2])
-        except Exception:
-            pass
-        defs = self.map.defs
-        self._score_regions = []
-        for key in ('goal1', 'goal2'):
-            self._score_regions.append(bs.NodeActor(bs.newnode('region', attrs={
-                'position': defs.boxes[key][0:3],
-                'scale': defs.boxes[key][6:9],
-                'type': 'box',
-                'materials': (self._score_region_material,)})))
-        try:
-            self._board = Board(self._score_to_win, self._time_limit > 0)
-            self._board.set_scores(0, 0)
-            self._board.set_clock(self._time_limit if self._time_limit > 0 else 0)
-        except Exception:
-            _err()
-        try:
-            hw = getattr(self.map, 'pitch_half_w', 4.6)
-            self._ref = Referee((0.0, 2.6, -(hw + 2.8)), self._ball_pos)
-        except Exception:
-            _err()
-        self._spawn_ball()
-        self._tick_timer = bs.Timer(1.0, bs.WeakCall(self._tick), repeat=True)
-        bs.timer(0.8, bs.Call(self._kickoff))
+        shared = SharedObjects.get()
+        self.team1 = self.teams[0]
+        self.team2 = self.teams[1]
+        ###
+        vs_text = bs.newnode('text',
+                 attrs={
+                    'position': (0,325),
+                    'text': 'VS',
+                    'color': (1,1,1),
+                    'h_align': 'center','v_align': 'center', 'vr_depth': 410, 'maxwidth': 600, 'shadow': 0.9, 'flatness': 1.0, 'scale':3, 'h_attach': 'center', 'v_attach': 'bottom', 'opacity': 0.9})
+        team1 = bs.newnode('text',
+                attrs={
+                    'position': (-1500,350),
+                    'text': self.team1.name,
+                    'color': self.team1.color,
+                    'h_align': 'center','v_align': 'center', 'vr_depth': 410, 'maxwidth': 600, 'shadow': 1.0, 'flatness': 1.0, 'scale':1.5, 'h_attach': 'center', 'v_attach': 'bottom', 'big': True})
+        team2 = bs.newnode('text',
+                attrs={
+                    'position': (1500,70),
+                    'text': self.team2.name,
+                    'color': self.team2.color,
+                    'h_align': 'center','v_align': 'center', 'vr_depth': 410, 'maxwidth': 600, 'shadow': 1.0, 'flatness': 1.0, 'scale':1.5, 'h_attach': 'center', 'v_attach': 'bottom', 'big': True})
+        bs.animate_array(team1, 'position', 2, {0:(-1500,350), 1:(-1500,350), 2:(-250,350), 3:(300,350), 4:(1500,350)}, loop=False)
+        bs.animate_array(team2, 'position', 2, {0:(1500,70), 1:(1500,70), 2:(250,70), 3:(-300,70), 4:(-1500,70)}, loop=False)
+        bs.animate(vs_text, 'opacity', {0:0, 1:0, 2:0.9, 2.1:1, 2.15:0.9, 2.20:1, 2.25:0.9, 2.30:1, 2.35:0.9, 2.40:1, 2.45:0.9, 2.50:1, 2.55:0.9, 4:0}, loop=False)
+        bs.timer(5, team1.delete)
+        bs.timer(5, team2.delete)
+        bs.timer(5, vs_text.delete)
+        goal1 = Wall(self.map.defs.boxes['goal1'][0:3], self.map.defs.boxes['goal1'][6:9])
+        goal2 = Wall(self.map.defs.boxes['goal2'][0:3], self.map.defs.boxes['goal2'][6:9])
+        goal1.node.materials = [self.score_region_material]
+        goal2.node.materials = [self.score_region_material]
+        self.score_regions.append(bs.NodeActor(goal1.node))
+        self.score_regions.append(bs.NodeActor(goal2.node))
+        # Some stupid text to notice...
+        self.credits = Text(f"Need Help on the Mod? \nDM him on Discord. \nDiscord: @therealhelloworld1999",0.8,(-650,-200),(0,0,0),0,'center','top',False,False,True)
+        delay = 0.15
+        bs.animate_array(self.credits.node, 'color', 3, self.rainbow_animate, loop=True)
+        bs.getsound('crowdChant').play()
+        self.map_highlights()
+        self.setup_standard_time_limit(self.time_limit)
+        self.ball_spawn_pos = self.map.get_flag_position(None)
+        if self.gk_mode:
+            self.gk_setup()
+        else:
+            self.update_scoreboard()
+            self.spawn_ball()
 
-    def _kickoff(self) -> None:
-        _snd('refWhistle')
-        try:
-            self._bc.kickoff()
-        except Exception:
-            _err()
+    def on_transition_in(self) -> None:
+        super().on_transition_in()
+        activity = bs.getactivity()
+        gnode = bs.getactivity().globalsnode
+        if self.night_mode:
+            gnode.tint = (0.72, 0.62, 0.72)
+        if self.icy_ground:
+            activity.map.is_hockey = True
+        else:
+            activity.map.is_hockey = False
 
-    def on_team_join(self, team: Team) -> None:
-        self._update_board()
+    def spawn_player(self, player: Player) -> bs.Actor:
+        if self.invincible_mode:
+            player.has_been_hurt = False
+            spaz = self.spawn_player_spaz(player)
+            spaz.impact_scale = 0
+            spaz.equip_boxing_gloves()
+        else:
+            player.has_been_hurt = True
+            spaz = self.spawn_player_spaz(player)
+        if self.enable_pickup:
+            spaz.connect_controls_to_player(enable_pickup=True)
+        else:
+            spaz.connect_controls_to_player(enable_pickup=False)
+        #player.assigninput(babase.InputType.JUMP_PRESS, lambda: self.backflip_player(player))
+        return spaz
 
-    def _ball_pos(self):
-        try:
-            if self._ball and self._ball.node:
-                return self._ball.node.position
-        except Exception:
-            pass
-        return None
-
-    # ---- ball ----
-    def _spawn_ball(self) -> None:
-        self._resetting = False
-        self._ball = Ball(self, self._ball_spawn_pos)
-        try:
-            bs.emitfx(position=self._ball_spawn_pos, velocity=(0, 2, 0),
-                      count=40, scale=1.2, spread=0.4, chunk_type='spark')
-        except Exception:
-            pass
-
-    def _ball_touched(self) -> None:
+    def handle_ball_player_collide(self) -> None:
         collision = bs.getcollision()
         try:
             ball = collision.sourcenode.getdelegate(Ball, True)
-            player = collision.opposingnode.getdelegate(
-                PlayerSpaz, True).getplayer(Player, True)
-        except bs.NotFoundError:
+            player = collision.opposingnode.getdelegate(PlayerSpaz, True).getplayer(Player, True)
+            ball.all_players_touched[player.team.id] = player
+        except:
             return
-        ball.last_players_to_touch[player.team.id] = player
-        ball.last_player = player
 
-    # ---- scoring ----
-    def _handle_score(self) -> None:
-        if self._ball is None or self._ball.scored or self._ended:
+    def handle_ball_wall_collide(self) -> None:
+        collision = bs.getcollision()
+        if not self.gk_mode:
             return
-        ball = self._ball
+        self.gk_saves_num_txt.node.text = str(int(self.gk_saves_num_txt.node.text)+1)
+        self.update_score_gk_mode()
+        self.kill_ball()
+        bs.timer(self.gmbsd, self.gk_setup)
+
+    def handle_score(self) -> None:
+        if self.ball is None:
+            return
+        gnode = bs.getactivity().globalsnode
         region = bs.getcollision().sourcenode
         index = 0
-        for index, r in enumerate(self._score_regions):
-            if region == r.node:
+        scorer_celebration_txt = random.choice(self.expressions) + ' ' + random.choice(self.emojis)
+        for index in range(len(self.score_regions)):
+            if region == self.score_regions[index].node:
                 break
-        scoring_team = None
         for team in self.teams:
             if team.id == index:
+                team.score += 1
                 scoring_team = team
-        if scoring_team is None:
+                team_color = team.color
+                for player in scoring_team.players:
+                    if player.actor:
+                        player.actor.handlemessage(bs.CelebrateMessage(self.bsd))
+                        #self.backflip_player(player)
+                        #player.actor.node.handlemessage("celebrate_l", 1000) #Waving The Left Hand
+                        #player.actor.node.handlemessage("celebrate_r", 1000) #Waving The Right Hand
+                if (scoring_team.id in self.ball.all_players_touched and self.ball.all_players_touched[scoring_team.id]):
+                    self.scorer = self.ball.all_players_touched[scoring_team.id]
+                    self.stats.player_scored(self.scorer,100,color=team_color)
+                    glow_color = (10, 10, 10)
+                    prev_color = self.scorer.actor.node.color
+                    bs.animate_array(self.scorer.actor.node, 'color', 3, {0:prev_color, 0.10:glow_color, 1.5:prev_color})
+                    try:
+                        self.assister = self.ball.all_players_hitted[-2]
+                        if self.scorer != self.assister and self.assister in scoring_team.players:
+                            pos = self.assister.actor.node.position
+                            self.stats.player_scored(self.assister, 70, color=team_color)
+                            bs.broadcastmessage(f"Goal Scorer: {self.scorer.getname()}", color=(0,1,0))
+                            bs.broadcastmessage(f"Assister: {self.assister.getname()}", color=(1,0.1,1))
+                            self.assister_txt = Text( 'Thanks bro',0.020,(pos[0], pos[1]+1.25, pos[2]),shadow=2)
+                            bs.animate_array(self.assister.actor.node, 'color', 3, {0:prev_color, 0.10:(0, 0, 1.5), 1.5:prev_color})
+                            bs.animate(self.assister_txt.node, 'opacity', {0:0, 0.10:1, 1.5:0})
+                            self.follow_assister()
+                            self.show_zoom_message(
+                                    'That\'s so tuff bro',
+                                    color=team_color,
+                            )
+                            bs.timer(self.bsd, self.assister_txt.delete)
+                        else:
+                            bs.broadcastmessage(f"Goal Scorer: {self.scorer.getname()}", color=(0,1,0))
+                    except:
+                        bs.broadcastmessage(f"Goal Scorer: {self.scorer.getname()}", color=(0,1,0))
+                    pos = self.scorer.actor.node.position
+                    self.scorer_txt = Text(scorer_celebration_txt, 0.020, (pos[0], pos[1]+1.25, pos[2]), team_color,2)
+                    bs.animate(self.scorer_txt.node, 'opacity', {0:0, 0.10:1, 1.5:0})
+                    self.follow_scorer()
+                    bs.timer(self.bsd, self.scorer_txt.delete)
+        goal_txt = Text('GOLAZOO!!!',0.05, (-3.5, 0, -3.5), team_color,1.5)
+        PopupText(
+                    position=(-0.0, -2.5, -3.5),
+                    text='GOAALLL!!!',
+                    random_offset=0.0,
+                    scale=5.0,
+                    color=team_color,
+                ).autoretain()
+        # Big Bang
+        explosion = bs.newnode('explosion',attrs={
+            'position': bs.getcollision().position,
+            'color': team_color,
+            'radius':4
+            })
+        bs.animate(goal_txt.node, 'opacity', {0:0, self.gtt:0.00, self.bsd-self.gtt:0.00, self.bsd:0})
+        bs.timer(self.bsd, goal_txt.delete)
+        bs.animate_array(gnode, 'tint', 3, {0:gnode.tint, 0.07:(0, 0, 0) , 0.30:gnode.tint})
+        # darker tint for A glance
+        bs.cameraflash(duration=1 if int(self.bsd) < 1 else int(self.bsd))
+        bs.getsound('foghorn').play()
+        bs.getsound('crowdChant').play()
+        bs.getsound('cheer').play()
+        bs.getsound('refWhistle').play()
+        bs.getsound('laserReverse').play()
+        ###
+        bs.timer(0.0, self.kill_ball)
+        if scoring_team.score < self.score_to_win:
+            bs.timer(self.bsd, self.spawn_ball)
+
+        light = bs.newnode('light',
+                           attrs={
+                               'position': bs.getcollision().position,
+                               'height_attenuated': False,
+                               'color': (0, 0.8, 1)
+                           })
+        bs.animate(light, 'intensity', {0: 0, 0.5: 1, 1.0: 0}, loop=True)
+        bs.timer(1.0, light.delete)
+        bs.emitfx(
+			position=self.ball_spawn_pos,
+			count=int(500),
+			scale=5,
+			spread=5,
+			chunk_type='spark')
+        if scoring_team.score >= self.score_to_win:
+            self.end_game()
+        self.update_scoreboard()
+
+    """ You Can Enable it When Scoring by Uncommenting The Line (443) """
+    """ or When You Press Jump by Uncommenting The Line (384) """
+    def backflip_player(self, player) -> None:
+        pp = player.actor.node.position
+        pv = player.actor.node.velocity
+        pr = player.actor.node.run
+        player.actor.node.handlemessage('impulse',pp[0],pp[1]-3,pp[2],pv[0],pv[1],pv[2],50*pr,10*pr,0,0,pv[0],pv[1],pv[2])
+        player.actor.node.handlemessage('impulse',pp[0],pp[1]-4,pp[2],pv[0],pv[1],pv[2],50*pr,20*pr,0,0,pv[0],pv[1],pv[2])
+        player.actor.node.handlemessage('impulse',pp[0],pp[1]-5,pp[2],0,10,0,50,20,0,0,0,10,0)
+        bs.emitfx(chunk_type='sweat',position=pp,count=12,scale=3.0,spread=0.6)
+        bs.emitfx(chunk_type='sweat',position=pp,velocity=(pv[0]*5,pv[1]*2,pv[2]), count=random.randrange(12,20), scale=2.4, spread=0.40)
+        bs.emitfx(chunk_type='spark',position=pp,count=12,scale=1.0,spread=0.4)
+
+    def follow_scorer(self) -> None:
+        if not self.scorer_txt.node:
             return
-        ball.scored = True
-        self._resetting = True
-        scoring_team.score += 1
-        scorer = ball.last_player
-        own = False
-        name = 'PLAYER'
-        icon = None
-        if scorer is not None:
-            try:
-                if scorer.exists():
-                    own = scorer.team.id != scoring_team.id
-                    name = scorer.getname(full=True, icon=False)
-                    icon = scorer.sessionplayer.get_icon()
-            except Exception:
-                pass
-        for player in scoring_team.players:
-            try:
-                if player.actor:
-                    player.actor.handlemessage(bs.CelebrateMessage(2.0))
-            except Exception:
-                pass
-        if self._ref:
-            self._ref.cheer()
-        self._update_board(pop=scoring_team.id)
-        sa, sb = self._scores()
-        clock = _clock_str(self._shown_time())
-        _snd('cheer')
-        _snd('refWhistle')
-        try:
-            bs.camerashake(intensity=2.0)
-        except Exception:
-            pass
-        self._fireworks(index)
-        try:
-            self._bc.goal(name, icon, scoring_team.id, own, sa, sb, clock)
-        except Exception:
-            _err()
-        if max(sa, sb) >= self._score_to_win:
-            bs.timer(4.0, bs.Call(self.end_game))
+        pos = self.scorer.actor.node.position
+        self.scorer_txt.node.position = (pos[0], pos[1] + 1.5, pos[2])
+        bs.timer(0, self.follow_scorer)
+
+    def follow_assister(self) -> None:
+        if not self.assister_txt.node:
             return
-        bs.timer(3.4, bs.Call(self._after_goal_reset))
-        if random.random() < RESULT_AFTER_GOAL_CHANCE:
-            bs.timer(5.6, bs.Call(self._maybe_result))
+        pos = self.assister.actor.node.position
+        self.assister_txt.node.position = (pos[0], pos[1] + 1.5, pos[2])
+        bs.timer(0, self.follow_assister)
 
-    def _fireworks(self, goal_index: int) -> None:
-        sign = 1.0 if goal_index == 1 else -1.0
-        L = getattr(self.map, 'pitch_half_l', 8.0)
-        for i in range(10):
-            bs.timer(i * 0.22, bs.Call(self._burst, sign * L * 0.8))
-
-    def _burst(self, x: float) -> None:
-        try:
-            bs.emitfx(position=(x + random.uniform(-2, 2), 2.0,
-                                random.uniform(-3, 3)),
-                      velocity=(0, 6, 0), count=random.randint(30, 60),
-                      scale=1.3, spread=1.2, chunk_type='spark')
-        except Exception:
-            pass
-
-    def _after_goal_reset(self) -> None:
-        if self._ended:
+    def follow_ball(self) -> None:
+        ball = self.ball
+        if ball is None or not ball.node:
             return
-        if self._ball:
-            self._ball.handlemessage(bs.DieMessage(immediate=True))
-        self._spawn_ball()
-        _snd('refWhistle', 0.7)
+        pos = ball.node.position
+        self.red_dot.node.position = (pos[0], self.red_dot_y, pos[2])
+        if ball.node.gravity_scale == 0: # if gravity is zero
+            if str(pos[0])[:5] != str(ball.spawn_pos[0])[:5]: # if The ball moved from it's spawn position a bit
+                ball.node.gravity_scale = ball.gravity # restore the gravity to normal.
+        bs.timer(0, self.follow_ball)
 
-    def _maybe_result(self) -> None:
-        if self._ended or self._resetting:
-            return
-        sa, sb = self._scores()
-        try:
-            self._bc.result(sa, sb, _clock_str(self._shown_time()))
-        except Exception:
-            _err()
+    def map_highlights(self) -> None:
+        if self.gk_mode:
+            gk_saves_txt = Text('Saves',0.03,(0.35, 2, -6),(0, 1, 0),1.5)
+            gk_goals_txt = Text('Goals',0.03,(-2.2, 2, -6),(1, 0, 0),1.5)
+            gk_total_txt = Text('Total',0.03,(3.9, 2, -6),(0.3, 1, 1),1.5)
+            self.gk_saves_num_txt = Text('0',0.03,(1.1,1,-6),(0,1,0),1.5)
+            self.gk_goals_num_txt = Text('0',0.03,(-1.5,1,-6),(1,0,0),1.5)
+            self.gk_total_num_txt = Text('0.0%',0.03,(4, 1, -6),(1, 0, 0.1),1.5)
+            front_wall = Wall((0, 5, -3), (50, 36, 0.5))
+            near_wall = Wall((0, 5, 3), (50, 36, 0.5))
+            mid_map_wall = Wall((-1, 5, 0), (0.5, 36, 20))
+            dots_color = (1, 0, 1)
+            y, z, x_start, x_end = 0.009, 2.45, -0.45, 8
+            diameter = 0.1
+            dots_len1 = int((-x_start+x_end)/diameter)
+            dots_len2 = int(z/diameter)
+            for i in range(0, dots_len1+1):
+                Dot((x_start+i/(1/diameter), y, -z), [diameter], dots_color)
+                Dot((x_start+i/(1/diameter), y, z), [diameter], dots_color)
+            for i in range(0, dots_len2+1):
+                Dot((x_start, y, z-i/(1/diameter)), [diameter], dots_color)
+                Dot((x_start, y, -z+i/(1/diameter)), [diameter], dots_color)
+        elif self.map_posters:
+            team1_txt = Text(self.team1.name,0.03,(-3.5, 2, -6),self.team1.color,1.5)
+            team2_txt = Text(self.team2.name,0.03,(1.3, 2, -6),self.team2.color,1.5)
+            self.team1_score_txt = Text(str(self.team1.score),0.035,(-1.3, 1, -6),self.team1.color,1.5)
+            self.team2_score_txt = Text(str(self.team2.score),0.035,(0.7, 1, -6),self.team2.color,1.5)
+            versis_txt = Text('VS',0.03,(-0.5, 2, -6),(1,1,1,0.7),1.5)
+            colon_txt = Text(':',0.03,(-0.15, 1.1, -6),(1,1,1,0.7),1.5)
+            bs_dcserver = bs.newnode('text', attrs={
+                'text': "    Visit BombSquad\'s \n      Discord Server: \ndiscord.gg/U7cUJTajpP",
+                'color': (1, 1, 1),
+                'opacity': 0.9,
+                'position': (-8.0, 4.3, -6),
+                'scale': 0.0150,
+                'in_world': True,
+                'shadow': 0.5
+                })
+            bs.animate(bs_dcserver, 'opacity', {0: 0.9, 3: 0.0, 6: 0.9, 6.15: 0.9}, loop=True)
+        if self.limited_map:
+            x, y, z, v = 8.25, 0, 7, 20
+            wall_scale = (0.5, 36, 10)
+            right_goal_R = Wall((x, y, -z), wall_scale)
+            right_goal_L = Wall((x, y, z), wall_scale)
+            right_goal_T = Wall((x, y+v, z-z), wall_scale)
+            left_goal_R = Wall((-x, y, z), wall_scale)
+            left_goal_L = Wall((-x, y, -z), wall_scale)
+            left_goal_T = Wall((-x, y+v, z-z), wall_scale)
+        # Map Edges Light Spots
+        pos1, pos2, pos3, pos4 = (-11.05, 0.3, -5.3), (11.9, 0.3, -4.04), (10.99, 0.3, 5.08), (-12, 0.3, 3.78)
+        up_wall = [(pos1[0]+i, pos1[1], pos1[2]) if i < 22 else (pos1[0]+i-0.2, pos1[1], pos1[2]+0.1) for i in range(0, 23, 2)]
+        right_wall = [(pos2[0], pos2[1], pos2[2]+i) for i in range(0, 9, 2)]
+        down_wall = [(pos3[0]-i, pos3[1], pos3[2]) for i in range(0, 23, 2)]
+        left_wall = [(pos4[0], pos4[1], pos4[2]-i) for i in range(0, 9, 2)]
+        light_positions = [i for i in up_wall+right_wall+down_wall+left_wall]
+        for light_pos in light_positions:
+            cannon_lights = bs.newnode('light', attrs={
+                'position': light_pos,
+                'intensity': 1.1,
+                'color': (0, 0.8, 1),
+                'radius': 0.16,
+                'height_attenuated': True
+                })
+            bs.animate(cannon_lights, 'intensity', {0: 0, 1.2: 1.1}, loop=False)
+            bs.animate_array(cannon_lights, 'color', 3, {0:(0,0.8,1), 2:(1,0,0), 4:(1,1,0), 6:(0,1,0), 8:(0,1,1), 10:(0,0,1), 12:(1,0,1), 14:(1,0,0), 16:(0,0.8,1), 16.1:(0,0.8,1)}, loop=True)
+            bs.timer(self.time_limit, cannon_lights.delete)
+        # massive light in middle
+        sun = bs.newnode('light', attrs={
+            'position': (0,6,0),
+            'color': (1, 1, 1),
+            'intensity': 0.19,
+            'radius': 3,
+            'height_attenuated': False
+            })
 
-    # ---- clock / board ----
-    def _scores(self):
-        a = b = 0
+    def on_team_join(self, team: Team) -> None:
+        pass
+
+    def get_instance_description(self) -> Union[str, Sequence]:
+        if self.gk_mode:
+            return self.gmgd
+        if self.score_to_win == 1:
+            return self.gd
+        return self.gd
+
+    def get_instance_description_short(self) -> Union[str, Sequence]:
+        if self.gk_mode:
+            return self.gmhd
+        if self.score_to_win == 1:
+            return self.hdag
+        return self.hd
+
+    def end_game(self) -> None:
+        results = bs.GameResults()
         for team in self.teams:
-            if team.id == 0:
-                a = team.score
-            elif team.id == 1:
-                b = team.score
-        return a, b
+            results.set_team_score(team, team.score)
+        self.end(results=results)
 
-    def _shown_time(self) -> float:
-        if self._time_limit > 0:
-            return max(0, self._time_limit - self._elapsed)
-        return self._elapsed
+    def update_scoreboard(self) -> None:
+        if self.map_posters:
+            try:
+                self.team1 = self.teams[0]
+                self.team1_score_txt.node.text = str(self.team1.score)
+                self.team1 = self.teams[1]
+                self.team2_score_txt.node.text = str(self.team2.score)
+            except:
+                pass
+        win_score = self.score_to_win
+        for team in self.teams:
+            self.scoreboard.set_team_value(team, team.score, win_score)
 
-    def _update_board(self, pop: int = -1) -> None:
-        if self._board:
-            a, b = self._scores()
-            self._board.set_scores(a, b, pop)
+    def create_red_dot(self) -> None:
+        self.red_dot = Dot((0, self.red_dot_y, 0), [0.2])
 
-    def _tick(self) -> None:
-        if self._ended:
+    def kill_ball(self) -> None:
+        ball = self.ball
+        self.ball = None
+        try:
+            self.red_dot.node.delete()
+        except Exception:
+            pass
+        try:
+            if ball is not None and ball.node:
+                ball.handlemessage(bs.DieMessage(immediate=True))
+        except Exception:
+            pass
+
+    def spawn_ball(self) -> None:
+        if self.gk_mode:
+            try:
+                if not self.red_dot.node:
+                    self.create_red_dot()
+            except:
+                self.create_red_dot()
+            self.ball = Ball(position=(0, 0, 0), is_area_of_interest=False)
+            self.follow_ball()
             return
-        self._elapsed += 1
-        if self._board:
-            self._board.set_clock(self._shown_time())
-        if self._time_limit > 0:
-            if (not self._half_shown
-                    and self._elapsed >= self._time_limit / 2
-                    and not self._resetting):
-                self._half_shown = True
-                sa, sb = self._scores()
-                try:
-                    self._bc.result(sa, sb, _clock_str(self._shown_time()),
-                                    title='HALF TIME')
-                except Exception:
-                    _err()
-            if self._elapsed >= self._time_limit:
-                self.end_game()
+        bs.getsound('swip').play()
+        bs.getsound('refWhistle').play()
+        assert self.ball_spawn_pos is not None
+        self.ball = Ball(position=self.ball_spawn_pos,is_area_of_interest=True)
+        self.create_red_dot()
+        self.follow_ball()
+        light = bs.newnode(
+            'light',
+            attrs={
+                'position': self.ball_spawn_pos,
+                'height_attenuated': False,
+                'color': (1, 0, 0),
+            },
+        )
+        bs.animate(light, 'intensity', {0.0: 0, 0.25: 1, 0.5: 0}, loop=False)
+        bs.timer(1.0, light.delete)
+        bs.emitfx(
+			position=self.ball_spawn_pos,
+			count=int(6.0 + 7.0 * 12),
+			scale=1,
+			spread=0.5,
+			chunk_type='spark')
 
-    # ---- game flow ----
-    def handlemessage(self, msg):
+    def handlemessage(self, msg: Any) -> Any:
         if isinstance(msg, bs.PlayerDiedMessage):
             super().handlemessage(msg)
             self.respawn_player(msg.getplayer(Player))
         elif isinstance(msg, BallDiedMessage):
-            if not self._resetting and not self._ended:
-                self._resetting = True
-                bs.timer(1.5, bs.Call(self._after_goal_reset))
+            if self.gk_mode:
+                return
+            if not self.has_ended() and self.ball is not None:
+                self.ball = None
+                bs.timer(self.bsd, self.spawn_ball)
         else:
-            return super().handlemessage(msg)
-        return None
+            super().handlemessage(msg)
 
-    def end_game(self) -> None:
-        if self._ended:
+    """———————————Assistant MODE (START)——————————— """
+    """ Ball is Attached to You!, it's Not That Cool But i Was Just Bored so i Made it """
+    def assistant_setup(self) -> None:
+        if self.gk_mode:
             return
-        self._ended = True
-        sa, sb = self._scores()
-        _snd('refWhistle')
-        _snd('cheer')
+        ball = self.ball
+        if not ball:
+            return
+        last_player = ball.all_players_hitted[0]
+        pos = last_player.actor.node.position
+        if not self.left_right or not self.up_down:
+            self.activated = False
+            return
+        self.left_right = last_player.actor.node.move_left_right/1.75
+        self.up_down = last_player.actor.node.move_up_down/1.75
+        if not self.left_right or not self.up_down:
+            self.activated = False
+            return
+        pos = (pos[0]+self.left_right, pos[1]+0.8, pos[2]-self.up_down)
+        ball.node.position = pos
+        self.activated = True
+        bs.timer(0, self.assistant_setup)
+
+    """———————————Assistant MODE (END)——————————— """
+
+    """———————————GK MODE (START)——————————— """
+
+    def gk_setup(self) -> None:
+        if self.ball:
+            self.kill_ball()
+        self.spawn_ball()
+        magnitude = random.randint(self.gk_mode, self.gk_mode+10)
+        velocity_magnitude = self.gk_mode/6
+        force_x = 15
+        force_y = 3
+        force_z = random.uniform(-2.7, 2.7)
+        self.ball.node.handlemessage('impulse',
+            0,0,0,3,3,3,
+            magnitude,
+            velocity_magnitude,
+            0,0,
+            force_x, force_y, force_z)
+
+    def update_score_gk_mode(self) -> None:
+        goals = int(self.gk_goals_num_txt.node.text)
+        saves = int(self.gk_saves_num_txt.node.text)
+        total = goals+saves
+        percentage = saves/total
+        new_txt = str(percentage*100)[:4]+'%' # just hate he 10 nums length number
+        self.gk_total_num_txt.node.text = new_txt
+        self.gk_total_num_txt.node.color = (1-percentage, percentage, 0.2)  # makin it goes to green when a good percent, red otherwise.
+
+    def handle_score_gk_mode(self) -> None:
+        self.kill_ball()
+        self.gk_goals_num_txt.node.text = str(int(self.gk_goals_num_txt.node.text)+1)
+        self.update_score_gk_mode()
+        explosion_color = (random.random(), random.random(), random.random())
+        explosion_radius = {self.gk_easy: 2, self.gk_medium: 3, self.gk_hard: 4}[self.gk_mode] # specific radius of explosion for the difficulty of game mode
+        explosion = bs.newnode('explosion',attrs={
+            'position': bs.getcollision().position,
+            'color': explosion_color,
+            'radius': explosion_radius
+            })
+        bs.timer(self.gmbsd, self.gk_setup)
+
+    """———————————GK MODE (END)——————————— """
+
+class SoccerMap(maps.HockeyStadium):
+
+    name = 'Soccer Stadium'
+    @classmethod
+    def get_preview_texture_name(cls) -> str:
+        return 'hockeyStadiumPreview'
+
+    @classmethod
+    def is_flat_ground(cls) -> bool:
+        return True
+
+    @classmethod
+    def on_preload(cls) -> Any:
+        data: dict[int, Any] = {'meshes': (
+            bs.getmesh('hockeyStadiumOuter'),
+            bs.getmesh('hockeyStadiumInner'),
+            bs.getmesh('hockeyStadiumStands')
+            ),
+            'vr_fill_mesh': bs.getmesh('footballStadiumVRFill'),
+            'collision_mesh': bs.getcollisionmesh('hockeyStadiumCollide'), # posts & walls that collides
+            'tex': bs.gettexture('menuBG'), # floor & foreground texture
+            'stands_tex': bs.gettexture('rampageBGColor2') # walls & background texture
+            }
+
+        material = bs.Material()
+        data['ice_material'] = material
+        return data
+
+    def __init__(self, vr_overlay_offset=None) -> None:
+        super().__init__(vr_overlay_offset=vr_overlay_offset)
+        shared = SharedObjects.get()
+        gnode = bs.getactivity().globalsnode
+        self.use_fixed_vr_overlay = False
+        self.node.materials = [shared.footing_material]
+        gnode.floor_reflection = False
+        self.floor.color = (0, 1, 0)
         try:
-            self._bc.final(sa, sb)
+            self._draw_markings()
         except Exception:
-            _err()
-        results = bs.GameResults()
-        for team in self.teams:
-            results.set_team_score(team, team.score)
-        bs.timer(5.0, bs.Call(self.end, results))
+            babase.print_exception()
+
+    def _draw_markings(self) -> None:
+        color = (1, 1, 1)
+        opacity = 1
+        base = dict(color=color, opacity=opacity, drawShadow=False,
+                    draw_beauty=True, additive=False)
+        _loc(shape='circleOutline', position=(0.00000001, 0.02, 0.00000001), size=[2.8], **base)
+        _loc(shape='box', position=(-7.3, 0.00, 0.0), size=(1.7, 0.01, 3.7), **base)
+        _loc(shape='box', position=(7.3, 0.00, 0.0), size=(1.7, 0.01, 3.7), **base)
+        _loc(shape='box', position=(0.0, 1.5, -6), size=(18.7, 0.05, 2.9), **base)
+        _loc(shape='circle', position=(0.000001, 0.02, 0.0000001), size=[0.4], **base)
+        _loc(shape='circle', position=(4.2, 0.02, 0), size=[0.2], **base)
+        _loc(shape='circle', position=(-4.2, 0.02, 0), size=[0.2], **base)
+        # center line + goal lines
+        for x in (0, -8.1, 8.1):
+            _loc(shape='circle', position=(x, 0.02, 0.0), size=(0.09, 10, 1000.5), **base)
 
 
-# --------------------------------------------------------------------------
-# Map registration (also done at import time, so the plugin toggle is not needed)
-# --------------------------------------------------------------------------
-def _map_registered() -> bool:
+# Register the map (import time, like the original mod)
+try:
+    if 'Soccer Stadium' not in babase.app.classic.maps:
+        bs.register_map(SoccerMap)
+except Exception:
     try:
-        return MAP_NAME in babase.app.classic.maps
+        bs._map.register_map(SoccerMap)
     except Exception:
-        return False
+        babase.print_exception()
 
-
-def _register_map() -> None:
-    try:
-        if not _map_registered():
-            bs.register_map(StudioPitch)
-    except Exception:
-        _err()
-
-
-_register_map()
-
-
-# ba_meta export babase.Plugin
-class StudioFoot(babase.Plugin):
-    def on_app_running(self) -> None:
-        _register_map()
+""" Need Help to this Mod? Ask HWProgram about this. """
